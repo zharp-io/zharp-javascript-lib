@@ -88,7 +88,8 @@ export function injectDirectory(dir: string, options: InjectOptions = {}): Injec
     const injected = injectCode(code, { stripSourceMappingUrl: options.stripSourceMappingUrl });
     let map;
     try {
-      map = injectMap(readFileSync(source.map, "utf8"), injected.debugId, source.map);
+      // The file and its map change together: if the map cannot be read, neither is written.
+      map = injectMap(readFileSync(source.map, "utf8"), injected.debugId, source.map, injected.lineShift);
     } catch (error) {
       logger.warn(`Skipped ${source.name}: ${source.mapName} is not a readable source map (${(error as Error).message}).`);
       continue;

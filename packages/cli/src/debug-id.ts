@@ -72,18 +72,38 @@ export interface InjectedCode {
   debugId: string;
   /** False when the file already had a debug ID: nothing was changed. */
   changed: boolean;
+  /** Lines added at the top of the file: its source map must be moved down by as many (injectMap). */
+  lineShift: number;
+}
+
+/**
+ * Whether line 1 holds code. Some runtimes compile CommonJS files with Node's module wrapper
+ * text in front of them — Vercel's functions do — and every column on line 1 then comes out
+ * 62 too far right, so a frame there maps to the wrong place. A blank first line takes that
+ * text instead, and no frame of the app's code is ever on line 1.
+ */
+function codeOnFirstLine(code: string): boolean {
+  const first = code.replace(/^﻿/, '').split(/\r?\n/, 1)[0];
+  return first.trim() !== '' && !first.startsWith('#!'); // a hashbang must stay first, and is not code
+}
+
+/** The code with a blank first line, after the byte-order mark if it has one. */
+function withBlankFirstLine(code: string, eol: string): string {
+  return code.startsWith('﻿') ? `﻿${eol}${code.slice(1)}` : `${eol}${code}`;
 }
 
 /**
  * The file with its debug ID: the registration line and the comment, appended after the code —
- * before a trailing `sourceMappingURL` comment, if there is one. Appending leaves every existing
- * line and column where it was, so the source map stays valid without being rewritten.
+ * before a trailing `sourceMappingURL` comment, if there is one — and a blank line at the top
+ * when line 1 holds code (see codeOnFirstLine). The map is then moved down by `lineShift` lines.
  *
- * A file that already has a debug ID is returned as it is, with that ID.
+ * A file that already has a debug ID keeps that ID.
  */
 export function injectCode(code: string, options: { stripSourceMappingUrl?: boolean } = {}): InjectedCode {
   const existing = existingDebugId(code);
   const eol = code.includes('\r\n') ? '\r\n' : '\n';
+  const lineShift = codeOnFirstLine(code) ? 1 : 0;
+  const top = (out: string) => (lineShift ? withBlankFirstLine(out, eol) : out);
   if (existing) {
     let out = code;
     // A bundler that writes debug IDs itself (Rollup's sourcemapDebugIds, webpack's
@@ -96,7 +116,8 @@ export function injectCode(code: string, options: { stripSourceMappingUrl?: bool
       out = lines.join(eol);
     }
     if (options.stripSourceMappingUrl) out = withoutSourceMappingUrl(out);
-    return { code: out, debugId: existing, changed: out !== code };
+    out = top(out);
+    return { code: out, debugId: existing, changed: out !== code, lineShift };
   }
   const debugId = debugIdFromContent(code);
   const lines = code.split(/\r?\n/);
@@ -109,8 +130,8 @@ export function injectCode(code: string, options: { stripSourceMappingUrl?: bool
     end--;
   }
   const body = lines.slice(0, end);
-  const out = [...body, registrationSnippet(debugId), `${DEBUG_ID_COMMENT}${debugId}`, ...tail].join(eol) + eol;
-  return { code: out, debugId, changed: true };
+  const out = top([...body, registrationSnippet(debugId), `${DEBUG_ID_COMMENT}${debugId}`, ...tail].join(eol) + eol);
+  return { code: out, debugId, changed: true, lineShift };
 }
 
 /** The code without its trailing `sourceMappingURL` comment — for maps that are not shipped. */
@@ -126,17 +147,35 @@ export function withoutSourceMappingUrl(code: string): string {
 /**
  * The source map with the debug ID in it, under both spellings in use (`debugId` from the TC39
  * proposal, `debug_id` from earlier tooling). Returns the text unchanged when it already matches.
+ * `lineShift`: lines injectCode added at the top of the file, so the mappings move down with it.
  */
-export function injectMap(mapText: string, debugId: string, mapPath?: string): { text: string; changed: boolean; hasSourcesContent: boolean } {
+export function injectMap(mapText: string, debugId: string, mapPath?: string, lineShift = 0): { text: string; changed: boolean; hasSourcesContent: boolean } {
   const map = JSON.parse(mapText);
   if (!map || typeof map !== 'object') throw new Error('not a source map');
+  if (lineShift > 0) shiftMap(map, lineShift);
   // The build machine has the sources: the app's own files go into the map, so the code shows.
   const filled = mapPath ? fillSourcesContent(map, mapPath) : 0;
   const hasSourcesContent = Array.isArray(map.sourcesContent) && map.sourcesContent.some((s: unknown) => typeof s === 'string');
-  if (!filled && map.debugId === debugId && map.debug_id === debugId) return { text: mapText, changed: false, hasSourcesContent };
+  if (!filled && !lineShift && map.debugId === debugId && map.debug_id === debugId) return { text: mapText, changed: false, hasSourcesContent };
   map.debugId = debugId;
   map.debug_id = debugId;
   return { text: JSON.stringify(map), changed: true, hasSourcesContent };
+}
+
+/**
+ * Move every mapping down by `lines` generated lines. In the mappings string each `;` starts the
+ * next generated line, so leading `;`s do it; an index map moves each section's offset instead.
+ */
+function shiftMap(map: { mappings?: unknown; sections?: unknown }, lines: number): void {
+  if (Array.isArray(map.sections)) {
+    for (const section of map.sections) {
+      if (section?.offset && typeof section.offset.line === 'number') section.offset.line += lines;
+      else throw new Error('index map section without an offset');
+    }
+    return;
+  }
+  if (typeof map.mappings !== 'string') throw new Error('source map without mappings');
+  map.mappings = ';'.repeat(lines) + map.mappings;
 }
 
 const MAX_SOURCE_BYTES = 1_000_000;

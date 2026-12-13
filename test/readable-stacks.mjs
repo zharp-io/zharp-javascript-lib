@@ -130,15 +130,29 @@ await check('debugIdFromContent: a v4-shaped UUID, the same for the same content
   assert.notEqual(cli.debugIdFromContent('console.log(2)'), a);
 });
 
-await check('injectCode: registration and comment appended, sourceMappingURL stays last; existing lines untouched', () => {
+await check('injectCode: blank first line, registration and comment appended, sourceMappingURL stays last; code lines moved down by one', () => {
   const code = 'var a=1;\nfunction b(){throw new Error("x")}\n//# sourceMappingURL=app.js.map\n';
-  const { code: out, debugId, changed } = cli.injectCode(code);
+  const { code: out, debugId, changed, lineShift } = cli.injectCode(code);
   assert.ok(changed);
+  assert.equal(lineShift, 1);
   const lines = out.split('\n');
-  assert.deepEqual(lines.slice(0, 2), ['var a=1;', 'function b(){throw new Error("x")}']);
-  assert.match(lines[2], /__zharpDebugIds=g\.__zharpDebugIds\|\|\{\}\)\[s\]="[0-9a-f-]{36}"/);
-  assert.equal(lines[3], `//# debugId=${debugId}`);
-  assert.equal(lines[4], '//# sourceMappingURL=app.js.map');
+  assert.deepEqual(lines.slice(0, 3), ['', 'var a=1;', 'function b(){throw new Error("x")}']);
+  assert.match(lines[3], /__zharpDebugIds=g\.__zharpDebugIds\|\|\{\}\)\[s\]="[0-9a-f-]{36}"/);
+  assert.equal(lines[4], `//# debugId=${debugId}`);
+  assert.equal(lines[5], '//# sourceMappingURL=app.js.map');
+});
+
+await check('injectCode: no blank line when line 1 is already blank or a hashbang; a BOM stays first', () => {
+  assert.equal(cli.injectCode('\nx();\n').lineShift, 0);
+  assert.ok(cli.injectCode('\nx();\n').code.startsWith('\nx();'));
+  const bang = cli.injectCode('#!/usr/bin/env node\nx();\n');
+  assert.equal(bang.lineShift, 0);
+  assert.ok(bang.code.startsWith('#!/usr/bin/env node\nx();'));
+  const bom = cli.injectCode('\uFEFFx();\n');
+  assert.equal(bom.lineShift, 1);
+  assert.ok(bom.code.startsWith('\uFEFF\nx();'));
+  const crlf = cli.injectCode('x();\r\n');
+  assert.ok(crlf.code.startsWith('\r\nx();'));
 });
 
 await check('injectCode is idempotent, and keeps CRLF line endings', () => {
@@ -186,6 +200,67 @@ await check('injectMap: debugId and debug_id set, mappings untouched', () => {
   assert.equal(cli.injectMap(out.text, 'abc').changed, false);
 });
 
+await check('injectMap with a line shift: mappings move down; an index map moves each section', () => {
+  const map = JSON.stringify({ version: 3, sources: ['a.js'], sourcesContent: ['x'], mappings: 'AAAA;AACA', names: [] });
+  const out = JSON.parse(cli.injectMap(map, 'abc', undefined, 1).text);
+  assert.equal(out.mappings, ';AAAA;AACA');
+  const index = JSON.stringify({ version: 3, sections: [{ offset: { line: 0, column: 0 }, map: { version: 3, sources: [], names: [], mappings: 'AAAA' } }, { offset: { line: 4, column: 2 }, map: { version: 3, sources: [], names: [], mappings: 'AAAA' } }] });
+  const shifted = JSON.parse(cli.injectMap(index, 'abc', undefined, 1).text);
+  assert.deepEqual(shifted.sections.map((s) => s.offset), [{ line: 1, column: 0 }, { line: 5, column: 2 }]);
+  // Already shifted and stamped: a second run changes nothing (injectCode reports no shift then).
+  assert.equal(cli.injectMap(cli.injectMap(map, 'abc', undefined, 1).text, 'abc', undefined, 0).changed, false);
+});
+
+await check('a one-line bundle run the way Vercel loads it (module wrapper on line 1) maps to the right line once injected; without the blank line it does not', async () => {
+  const { SourceMap } = await import('node:module');
+  const Module = (await import('node:module')).default;
+  const vm = await import('node:vm');
+  const dir = join(tmp, 'line-one');
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src/ledger.js'), [
+    'const schedules = { card: null };',
+    'export function fee(entry) {',
+    '  const schedule = schedules[entry.kind];',
+    '  return Math.round(entry.amount * schedule.rateBps / 1e4);',
+    '}',
+    'export function reconcile(entries) { return entries.map((e) => fee(e)); }',
+  ].join('\n'));
+  await esbuild.build({ entryPoints: [join(dir, 'src/ledger.js')], bundle: true, minify: true, sourcemap: true, format: 'cjs', platform: 'node', outfile: join(dir, 'out/ledger.js'), logLevel: 'silent' });
+  const file = join(dir, 'out/ledger.js');
+  const before = { code: read(file), map: JSON.parse(read(`${file}.map`)) };
+  assert.equal(before.code.split('\n').filter(Boolean).length, 2, 'code on one line, then the sourceMappingURL');
+
+  // How the function host compiles it: the file's text inside Node's module wrapper, via vm.Script.
+  const throwAt = (code, wrapped) => {
+    const mod = { exports: {} };
+    const fn = wrapped
+      ? new vm.Script(Module.wrap(code), { filename: file }).runInThisContext()
+      : vm.compileFunction(code, ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file });
+    fn.call(mod.exports, mod.exports, () => ({}), mod, file, dirname(file));
+    try { mod.exports.reconcile([{ kind: 'card', amount: 100 }]); } catch (error) {
+      const top = error.stack.split('\n').find((l) => l.includes(file));
+      const [, line, column] = /:(\d+):(\d+)\)?$/.exec(top);
+      return { line: Number(line), column: Number(column) };
+    }
+    throw new Error('did not throw');
+  };
+  const sourceLine = (map, at) => new SourceMap(map).findEntry(at.line - 1, at.column - 1).originalLine + 1;
+
+  // Control: without the blank line, the wrapper moves line 1's columns and the map lands elsewhere.
+  assert.equal(sourceLine(before.map, throwAt(before.code, false)), 4, 'plain Node maps to line 4');
+  assert.notEqual(sourceLine(before.map, throwAt(before.code, true)), 4, 'the wrapper breaks it (the bug)');
+
+  cli.injectDirectory(join(dir, 'out'), { logger: silent });
+  const after = { code: read(file), map: JSON.parse(read(`${file}.map`)) };
+  assert.equal(after.code.split('\n')[0], '');
+  assert.equal(sourceLine(after.map, throwAt(after.code, false)), 4, 'plain Node, injected');
+  assert.equal(sourceLine(after.map, throwAt(after.code, true)), 4, 'wrapped, injected: the fix');
+  // Running it again leaves the file and map as they are.
+  cli.injectDirectory(join(dir, 'out'), { logger: silent });
+  assert.equal(read(file), after.code);
+  assert.deepEqual(JSON.parse(read(`${file}.map`)), after.map);
+});
+
 await check('globs: ** across directories, * within one, a bare name at any depth', () => {
   const f = cli.pathFilter(['assets/**/*.js', 'main.mjs'], ['**/vendor-*.js']);
   assert.ok(f('assets/index.js'));
@@ -210,15 +285,15 @@ console.log('\n@zharp/cli: sourcemaps inject / upload');
     assert.match(inject.out, /Injected debug IDs into 2 file\(s\)/);
   });
 
-  await check('inject: the file ends with registration + debugId + sourceMappingURL; the map carries the same ID', () => {
+  await check('inject: a blank first line, then the code; it ends with registration + debugId + sourceMappingURL; the map carries the same ID, one line down', () => {
     const code = read(join(dir, 'app.js'));
     const id = debugIdOf(join(dir, 'app.js'));
-    assert.ok(code.startsWith(codeBefore.replace(/\n\/\/# sourceMappingURL=.*\n$/, '')));
+    assert.ok(code.startsWith('\n' + codeBefore.replace(/\n\/\/# sourceMappingURL=.*\n$/, '')));
     assert.match(code, /\n\/\/# debugId=[0-9a-f-]{36}\n\/\/# sourceMappingURL=app\.js\.map\n$/);
     const map = JSON.parse(read(join(dir, 'app.js.map')));
     assert.equal(map.debugId, id);
     assert.equal(map.debug_id, id);
-    assert.equal(map.mappings, mapBefore.mappings, 'mappings unchanged');
+    assert.equal(map.mappings, ';' + mapBefore.mappings, 'mappings one line down, otherwise unchanged');
     assert.deepEqual(map.sourcesContent, mapBefore.sourcesContent);
   });
 
