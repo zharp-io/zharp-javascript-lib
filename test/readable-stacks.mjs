@@ -557,7 +557,7 @@ await check('webpack plugin: an unset devtool becomes hidden-source-map in produ
   assert.equal(dev.options.devtool, 'eval');
 });
 
-await check('withZharp: object and function configs; runAfterProductionCompile chains the app\'s own; webpack fallback adds the plugin', async () => {
+await check('withZharp: object and function configs; server maps kept out of the functions; runAfterProductionCompile chains the app\'s own; webpack fallback adds the plugin', async () => {
   const calls = [];
   const config = withZharp(
     { reactStrictMode: true, compiler: { runAfterProductionCompile: async () => calls.push('own') } },
@@ -566,6 +566,9 @@ await check('withZharp: object and function configs; runAfterProductionCompile c
   assert.equal(config.reactStrictMode, true);
   assert.equal(config.productionBrowserSourceMaps, true);
   assert.equal(config.experimental.serverSourceMaps, true);
+  assert.deepEqual(config.outputFileTracingExcludes, { '/**': ['.next/server/**/*.map'] });
+  const kept = withZharp({ outputFileTracingExcludes: { '/**': ['tmp/**'], '/api/*': ['x'] } }, { dryRun: true, silent: true });
+  assert.deepEqual(kept.outputFileTracingExcludes, { '/**': ['tmp/**', '.next/server/**/*.map'], '/api/*': ['x'] });
   const distDir = join(tmp, 'next-dist');
   cpSync(await bundle('next-static'), join(distDir, 'static/chunks'), { recursive: true });
   await config.compiler.runAfterProductionCompile({ distDir, projectDir: tmp });

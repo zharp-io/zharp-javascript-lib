@@ -3,6 +3,12 @@
  * server code. On `next build` it turns on source maps, injects debug IDs into the emitted
  * chunks (client and server), uploads them to Zharp and deletes the maps from `.next`.
  *
+ * Server maps never ship with the deployed functions (outputFileTracingExcludes), even when
+ * `deleteSourcemapsAfterUpload` is false: a runtime that finds them (Vercel, or Node with
+ * --enable-source-maps) rewrites error stacks itself, and gets them wrong — paths joined onto the
+ * bundle's folder, lines off, names still minified — and Zharp can no longer map the raw frames
+ * with the uploaded maps. This is what Sentry and PostHog do too.
+ *
  *     // next.config.mjs
  *     import { withZharp } from '@zharp/nextjs';
  *     export default withZharp({ reactStrictMode: true }, { app: 42 });
@@ -65,6 +71,8 @@ function apply(config: NextConfigObject, options: ZharpNextOptions): NextConfigO
     // comments pointing at them removed).
     productionBrowserSourceMaps: true,
     experimental: { ...config.experimental, serverSourceMaps: true },
+    // Generated for the upload only: kept out of every server function (see the top of this file).
+    outputFileTracingExcludes: withServerMapsExcluded(config.outputFileTracingExcludes),
     // @zharp/node (loaded from instrumentation.ts) is required at run time, not bundled: it and
     // OpenTelemetry patch modules as Node loads them, and bundling their optional dependencies
     // breaks Turbopack builds.
@@ -95,5 +103,14 @@ function apply(config: NextConfigObject, options: ZharpNextOptions): NextConfigO
   };
   return out;
 }
+
+/** Every route's trace excludes the server's source maps, on top of what the app already excludes. */
+export function withServerMapsExcluded(existing: Record<string, string[]> | undefined): Record<string, string[]> {
+  const out: Record<string, string[]> = { ...(existing ?? {}) };
+  out['/**'] = [...new Set([...(out['/**'] ?? []), SERVER_MAPS])];
+  return out;
+}
+
+const SERVER_MAPS = '.next/server/**/*.map';
 
 export default withZharp;
